@@ -1,0 +1,25 @@
+[package]
+name = "zest"
+version = "0.1.0"
+edition = "2021"
+description = "A retro peer-to-peer-style desktop client for Spotify"
+
+[dependencies]
+librespot-core = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-oauth = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-playback = { version = "0.8.0", default-features = false, features = ["rodio-backend", "rustls-tls-webpki-roots"] }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui_extras = "0.38.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+dirs = "6"
+open = "5"
+
+[profile.release]
+opt-level = 3
+strip = true
