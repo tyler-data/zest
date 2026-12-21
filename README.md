@@ -111,4 +111,12 @@ When Spotify's Web API can see Zest's player, Zest hands it the upcoming
 songs, so tracks flow without gaps. Otherwise Zest plays one song at a time
 over the local connection.
 
+## License
+
+Zest's source code is released under the [MIT License](LICENSE).
+
+Spotify Soloist isn't part of this repository. You download it from Spotify,
+and it's covered by Spotify's own terms. Using Spotify through Zest is subject
+to the Spotify Terms of Use and the Spotify Developer Terms.
+
 *Zest is an unofficial fan project and isn't affiliated with Spotify.*

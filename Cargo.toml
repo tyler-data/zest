@@ -3,6 +3,8 @@ name = "zest"
 version = "0.1.0"
 edition = "2021"
 description = "A retro peer-to-peer-style desktop client for Spotify"
+license = "MIT"
+repository = "https://github.com/tyler-data/zest"
 
 [dependencies]
 librespot-oauth = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
