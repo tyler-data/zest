@@ -1,4 +1,10 @@
-# Zest
+<p align="center">
+  <img src="assets/zest.svg" alt="Zest icon: a glossy lime slice with music notes" width="160">
+</p>
+
+<h1 align="center">Zest</h1>
+
+<p align="center"><em>Spotify, the old-fashioned way.</em></p>
 
 **Spotify, the old-fashioned way.** Zest is a native Linux desktop front end for
 your Spotify account, written in Rust, that looks and feels like an early-2000s
