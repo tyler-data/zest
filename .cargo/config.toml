@@ -1,4 +1,0 @@
-# Lets the build find ALSA headers extracted into .build-deps/ (see README).
-# Harmless if you instead `sudo apt install libasound2-dev`.
-[env]
-PKG_CONFIG_PATH = { value = ".build-deps/root/usr/lib/x86_64-linux-gnu/pkgconfig", relative = true }

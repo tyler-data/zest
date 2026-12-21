@@ -74,7 +74,25 @@ impl Item {
 pub struct Profile {
     pub display_name: String,
     pub product: String,
-    pub country: String,
+}
+
+/// A Spotify Connect device (an official Spotify app that can play audio).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub active: bool,
+    pub volume: Option<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Playback {
+    pub is_playing: bool,
+    pub progress_ms: u32,
+    pub device_id: String,
+    pub volume: Option<u8>,
+    pub item: Option<Item>,
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -172,14 +190,39 @@ impl Api {
 
     /// GET with bearer token, retrying politely on 429 / 5xx.
     pub async fn get(&self, token: &str, path: &str, query: &[(&str, String)]) -> Result<Value> {
+        self.send(reqwest::Method::GET, token, path, query, None)
+            .await?
+            .ok_or_else(|| anyhow!("empty response from {path}"))
+    }
+
+    /// Any request; `Ok(None)` for empty (204) responses.
+    pub async fn send(
+        &self,
+        method: reqwest::Method,
+        token: &str,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<Option<Value>> {
         let url = if path.starts_with("http") { path.to_string() } else { format!("{BASE}{path}") };
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let resp = self.http.get(&url).bearer_auth(token).query(query).send().await?;
+            let mut req = self.http.request(method.clone(), &url).bearer_auth(token).query(query);
+            req = match body {
+                Some(b) => req.json(b),
+                // Spotify wants an explicit length on body-less PUT/POST.
+                None if method != reqwest::Method::GET => req.header("content-length", "0"),
+                None => req,
+            };
+            let resp = req.send().await?;
             let status = resp.status();
             if status.is_success() {
-                return Ok(resp.json().await?);
+                let text = resp.text().await.unwrap_or_default();
+                if text.trim().is_empty() {
+                    return Ok(None);
+                }
+                return Ok(serde_json::from_str(&text).ok());
             }
             if (status.as_u16() == 429 || status.is_server_error()) && attempt < 4 {
                 let wait = resp
@@ -202,6 +245,65 @@ impl Api {
         }
     }
 
+    // ───────────── Spotify Connect (remote control of a Spotify app) ─────────────
+
+    pub async fn devices(&self, token: &str) -> Result<Vec<Device>> {
+        let v = self.get(token, "/me/player/devices", &[]).await?;
+        Ok(v.get("devices")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter(|d| !d.get("is_restricted").and_then(Value::as_bool).unwrap_or(false))
+                    .map(|d| Device {
+                        id: s(d, "id"),
+                        name: s(d, "name"),
+                        kind: s(d, "type"),
+                        active: d.get("is_active").and_then(Value::as_bool).unwrap_or(false),
+                        volume: d.get("volume_percent").and_then(Value::as_u64).map(|v| v as u8),
+                    })
+                    .filter(|d| !d.id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Current playback, or `None` when nothing is active.
+    pub async fn playback(&self, token: &str) -> Result<Option<Playback>> {
+        let v = self
+            .send(reqwest::Method::GET, token, "/me/player", &[("additional_types", "track".into())], None)
+            .await?;
+        Ok(v.map(|v| {
+            let item = v.get("item").and_then(|i| parse_item(Kind::Track, i));
+            Playback {
+                is_playing: v.get("is_playing").and_then(Value::as_bool).unwrap_or(false),
+                progress_ms: v.get("progress_ms").and_then(Value::as_u64).unwrap_or(0) as u32,
+                device_id: v.get("device").map(|d| s(d, "id")).unwrap_or_default(),
+                volume: v
+                    .get("device")
+                    .and_then(|d| d.get("volume_percent"))
+                    .and_then(Value::as_u64)
+                    .map(|x| x as u8),
+                item,
+            }
+        }))
+    }
+
+    pub async fn play(&self, token: &str, device: &str, uris: &[String], position_ms: u32) -> Result<()> {
+        let body = serde_json::json!({ "uris": uris, "position_ms": position_ms });
+        self.send(reqwest::Method::PUT, token, "/me/player/play", &[("device_id", device.into())], Some(&body))
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn player_cmd(&self, token: &str, method: reqwest::Method, path: &str, query: &[(&str, String)]) -> Result<()> {
+        self.send(method, token, path, query, None).await.map(|_| ())
+    }
+
+    pub async fn transfer(&self, token: &str, device: &str, play: bool) -> Result<()> {
+        let body = serde_json::json!({ "device_ids": [device], "play": play });
+        self.send(reqwest::Method::PUT, token, "/me/player", &[], Some(&body)).await.map(|_| ())
+    }
+
     pub async fn profile(&self, token: &str) -> Result<Profile> {
         let v = self.get(token, "/me", &[]).await?;
         Ok(Profile {
@@ -210,7 +312,6 @@ impl Api {
                 if d.is_empty() { s(&v, "id") } else { d }
             },
             product: s(&v, "product"),
-            country: s(&v, "country"),
         })
     }
 

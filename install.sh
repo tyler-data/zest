@@ -4,21 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# ALSA headers are needed to build the audio output. If they aren't installed
-# system-wide, fetch the Ubuntu/Mint package into .build-deps/ (no root needed).
-if ! pkg-config --exists alsa 2>/dev/null && [ ! -f .build-deps/root/usr/lib/x86_64-linux-gnu/pkgconfig/alsa.pc ]; then
-  echo "==> ALSA development headers not found; fetching them locally (or run: sudo apt install libasound2-dev)"
-  mkdir -p .build-deps && pushd .build-deps >/dev/null
-  apt-get download libasound2-dev
-  dpkg-deb -x libasound2-dev_*.deb root
-  D="$PWD/root"
-  LIB=$(ls /usr/lib/x86_64-linux-gnu/libasound.so.2.* | head -1)
-  ln -sf "$LIB" root/usr/lib/x86_64-linux-gnu/libasound.so
-  sed -i "s#^prefix=.*#prefix=$D/usr#; s#^libdir=.*#libdir=$D/usr/lib/x86_64-linux-gnu#; s#^includedir=.*#includedir=$D/usr/include#" \
-    root/usr/lib/x86_64-linux-gnu/pkgconfig/alsa.pc
-  popd >/dev/null
-fi
-
 echo "==> Building (release)…"
 cargo build --release
 
@@ -34,5 +19,11 @@ chmod 644 "$APP_DIR/zest.desktop"
 
 command -v update-desktop-database >/dev/null && update-desktop-database "$APP_DIR" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+
+if ! command -v spotify >/dev/null && ! flatpak info com.spotify.Client >/dev/null 2>&1 && [ ! -e /snap/bin/spotify ]; then
+  echo
+  echo "!! Zest plays music through the official Spotify app, which isn't installed."
+  echo "   Install it with:  flatpak install flathub com.spotify.Client"
+fi
 
 echo "==> Installed. Launch “Zest” from the app menu, or run: $BIN_DIR/zest"

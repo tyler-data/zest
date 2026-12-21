@@ -1,7 +1,8 @@
 //! The egui front-end.
 
 use crate::api::{Item, Kind};
-use crate::backend::{Cmd, Ev, PlayerUpdate, TabId};
+use crate::api::{Device, Playback};
+use crate::backend::{Cmd, Ev, TabId};
 use crate::theme::{self, Glyph};
 use eframe::egui::{
     self, vec2, Align, Align2, Color32, CornerRadius, Key, Layout, Rect, RichText, Sense, Stroke,
@@ -13,9 +14,8 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
-const BITRATE_KBPS: u64 = 320;
 const TIPS: &[&str] = &[
-    "Double-click a song to play it right away. Use “Download” to line it up in the queue instead.",
+    "Double-click a song to play it right away. Use “Add to Queue” to line it up for later instead.",
     "Right-click any result for more options, such as browsing the whole album.",
     "Press Space to pause or resume, Ctrl+F to jump to the search box, Ctrl+← / Ctrl+→ to skip.",
     "Search for albums or playlists and double-click one to browse everything in it.",
@@ -27,6 +27,7 @@ const TIPS: &[&str] = &[
 #[derive(PartialEq)]
 enum Auth {
     Starting,
+    NeedSetup,
     NeedLogin,
     Waiting,
     Failed(String),
@@ -53,9 +54,7 @@ enum Col {
     Quality,
     Name,
     Type,
-    Size,
     Length,
-    Bitrate,
     Artist,
     Album,
     Year,
@@ -68,9 +67,7 @@ impl Col {
             Col::Quality => "Quality",
             Col::Name => "Name",
             Col::Type => "Type",
-            Col::Size => "Size",
             Col::Length => "Length",
-            Col::Bitrate => "Bitrate",
             Col::Artist => match kind {
                 Kind::Playlist => "Owner",
                 _ => "Artist",
@@ -90,10 +87,7 @@ fn columns_for(kind: Kind) -> &'static [Col] {
         Kind::Track => &[
             Col::Quality,
             Col::Name,
-            Col::Type,
-            Col::Size,
             Col::Length,
-            Col::Bitrate,
             Col::Artist,
             Col::Album,
             Col::Year,
@@ -160,10 +154,10 @@ impl ResultTab {
                     Col::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                     Col::Artist => a.artist.to_lowercase().cmp(&b.artist.to_lowercase()),
                     Col::Album => a.album.to_lowercase().cmp(&b.album.to_lowercase()),
-                    Col::Size | Col::Length => a.duration_ms.cmp(&b.duration_ms),
+                    Col::Length => a.duration_ms.cmp(&b.duration_ms),
                     Col::Year => a.year.cmp(&b.year),
                     Col::Count => a.count.cmp(&b.count),
-                    Col::Type | Col::Bitrate => std::cmp::Ordering::Equal,
+                    Col::Type => std::cmp::Ordering::Equal,
                 };
                 if asc {
                     o
@@ -266,8 +260,20 @@ pub struct App {
     play: PlayState,
     pos_ms: u32,
     pos_at: Instant,
-    volume: u16,
+    volume: u8,
+    vol_dragging: bool,
     shuffle: bool,
+    /// When we last asked Spotify to start a track (state polls lag a bit).
+    play_requested: Option<Instant>,
+    /// Furthest position seen for the current track (to spot its natural end).
+    last_progress: u32,
+    /// Something not started by Zest is playing in the Spotify app.
+    external: Option<Item>,
+    poll_fast_sent: bool,
+    devices: Vec<Device>,
+    device_sel: Option<String>,
+    client_id_input: String,
+    redirect_uri: String,
     repeat: bool,
     rng: u64,
 
@@ -281,7 +287,11 @@ pub struct App {
 impl Drop for App {
     fn drop(&mut self) {
         // Stop audio promptly and don't block the UI thread on shutdown.
-        let _ = self.cmd.send(Cmd::Stop);
+        // Closing Zest stops the music, like closing any player would.
+        if matches!(self.play, PlayState::Playing | PlayState::Loading) {
+            let _ = self.cmd.send(Cmd::Pause);
+            std::thread::sleep(Duration::from_millis(700));
+        }
         if let Some(rt) = self.rt.take() {
             rt.shutdown_timeout(Duration::from_millis(300));
         }
@@ -426,7 +436,16 @@ impl App {
             play: PlayState::Stopped,
             pos_ms: 0,
             pos_at: Instant::now(),
-            volume: u16::MAX / 10 * 7,
+            volume: 70,
+            vol_dragging: false,
+            play_requested: None,
+            last_progress: 0,
+            external: None,
+            poll_fast_sent: false,
+            devices: vec![],
+            device_sel: None,
+            client_id_input: String::new(),
+            redirect_uri: crate::backend::redirect_uri(),
             shuffle: false,
             repeat: false,
             rng: seed,
@@ -476,13 +495,34 @@ impl App {
                     self.auth = Auth::Failed(friendly_login_error(&e));
                     self.status = "Sign-in failed".into();
                 }
-                Ev::LoggedIn { user, product, country, volume } => {
-                    self.log(format!("Connected as {user} ({product}, {country})"));
+                Ev::NeedSetup { redirect_uri } => {
+                    self.auth = Auth::NeedSetup;
+                    self.redirect_uri = redirect_uri;
+                    self.status = "One-time setup needed".into();
+                }
+                Ev::Devices { list, selected } => {
+                    if list.is_empty() {
+                        self.log("No Spotify app is open yet. Zest will start one when you press play.");
+                    }
+                    self.devices = list;
+                    self.device_sel = selected;
+                }
+                Ev::Playback(p) => self.on_playback(p),
+                Ev::PlayFailed(msg) => {
+                    self.log(format!("Playback problem: {msg}"));
+                    self.status = msg;
+                    if self.play == PlayState::Loading {
+                        self.play = PlayState::Stopped;
+                        self.play_requested = None;
+                        self.set_cur_status(QStatus::Stopped);
+                    }
+                }
+                Ev::LoggedIn { user, product } => {
+                    self.log(format!("Connected as {user}"));
                     self.auth = Auth::In;
                     self.user = user;
                     self.product = product;
-                    self.volume = volume;
-                    self.status = "Connected".into();
+                    self.status = "Connected. Search for something to play.".into();
                     self.send(Cmd::Playlists);
                     self.open_liked(false);
                 }
@@ -516,7 +556,6 @@ impl App {
                     self.playlists = p;
                     self.playlists_loaded = true;
                 }
-                Ev::Player(u) => self.on_player(u),
                 Ev::Log(s) => self.log(s),
             }
         }
@@ -551,51 +590,92 @@ impl App {
         self.current.and_then(|i| self.queue.get(i)).map(|q| q.item.uri.as_str())
     }
 
-    fn on_player(&mut self, u: PlayerUpdate) {
-        let cur = self.cur_uri().map(str::to_owned);
-        let is_cur = |uri: &str| cur.as_deref() == Some(uri);
-        match u {
-            PlayerUpdate::Loading { uri } if is_cur(&uri) => {
-                self.play = PlayState::Loading;
-                self.set_cur_status(QStatus::Connecting);
+    /// Mirror the Spotify app's state into Zest's queue and player.
+    fn on_playback(&mut self, p: Option<Playback>) {
+        let grace = self.play_requested.is_some_and(|t| t.elapsed() < Duration::from_secs(7));
+        let Some(p) = p else {
+            // Nothing is active in Spotify.
+            if !grace && matches!(self.play, PlayState::Playing | PlayState::Paused) {
+                self.play = PlayState::Stopped;
+                self.set_cur_status(QStatus::Stopped);
             }
-            PlayerUpdate::Playing { uri, position_ms } if is_cur(&uri) => {
-                self.play = PlayState::Playing;
-                self.pos_ms = position_ms;
-                self.pos_at = Instant::now();
-                self.set_cur_status(QStatus::Streaming);
+            return;
+        };
+        if !self.vol_dragging {
+            if let Some(v) = p.volume {
+                self.volume = v;
             }
-            PlayerUpdate::Paused { uri, position_ms } if is_cur(&uri) => {
-                self.play = PlayState::Paused;
-                self.pos_ms = position_ms;
-                self.pos_at = Instant::now();
-                self.set_cur_status(QStatus::Paused);
-            }
-            PlayerUpdate::Stopped { uri } if is_cur(&uri) => {
-                if self.play != PlayState::Loading {
-                    self.play = PlayState::Stopped;
-                    self.pos_ms = 0;
-                    self.set_cur_status(QStatus::Stopped);
-                }
-            }
-            PlayerUpdate::EndOfTrack { uri } if is_cur(&uri) => {
+        }
+        let Some(item) = p.item.clone() else { return };
+        let state = if p.is_playing { PlayState::Playing } else { PlayState::Paused };
+        let cur = self.current.and_then(|i| self.queue.get(i)).map(|q| q.item.clone());
+
+        // 1. Spotify is playing our current song.
+        if let Some(c) = cur.as_ref().filter(|c| c.uri == item.uri) {
+            self.external = None;
+            let dur = c.duration_ms as u32;
+            let near_end = dur > 0 && self.last_progress + 5000 >= dur;
+            let at_rest = p.progress_ms == 0 || p.progress_ms + 1500 >= dur;
+            if !p.is_playing && !grace && near_end && at_rest && self.play == PlayState::Playing {
+                // It finished and Spotify stopped: carry on with our queue.
                 self.set_cur_status(QStatus::Complete);
                 self.advance(true);
+                return;
             }
-            PlayerUpdate::Unavailable { uri } if is_cur(&uri) => {
-                let name = self.current.map(|i| self.queue[i].item.name.clone()).unwrap_or_default();
-                self.log(format!("“{name}” is unavailable — skipping"));
-                self.set_cur_status(QStatus::Unavailable);
-                self.advance(true);
+            if p.is_playing || !grace {
+                self.play = state;
+                self.play_requested = None;
+                self.set_cur_status(if p.is_playing { QStatus::Streaming } else { QStatus::Paused });
             }
-            PlayerUpdate::PreloadNext { uri } if is_cur(&uri) => {
-                if let Some(n) = self.peek_next() {
-                    let uri = self.queue[n].item.uri.clone();
-                    self.send(Cmd::Preload { uri });
-                }
-            }
-            _ => {}
+            self.pos_ms = p.progress_ms;
+            self.pos_at = Instant::now();
+            self.last_progress = p.progress_ms;
+            return;
         }
+
+        // 2. Spotify moved on to a song we lined up for it.
+        let expected = if self.shuffle {
+            self.queue.iter().position(|q| q.status == QStatus::Queued && q.item.uri == item.uri)
+        } else {
+            self.peek_next().filter(|&i| self.queue[i].item.uri == item.uri)
+        };
+        if let (Some(i), false) = (expected, grace) {
+            self.set_cur_status(QStatus::Complete);
+            self.current = Some(i);
+            self.queue[i].status = if p.is_playing { QStatus::Streaming } else { QStatus::Paused };
+            self.play = state;
+            self.external = None;
+            self.pos_ms = p.progress_ms;
+            self.pos_at = Instant::now();
+            self.last_progress = p.progress_ms;
+            self.status = format!("Now playing: {}", display_name(&self.queue[i].item));
+            return;
+        }
+        if grace {
+            return; // our play request hasn't reached the Spotify app yet
+        }
+
+        // 3. Our song ended and Spotify wandered off (autoplay): resume our queue.
+        if let Some(c) = &cur {
+            let dur = c.duration_ms as u32;
+            if self.play == PlayState::Playing && self.external.is_none() && dur > 0 && self.last_progress + 5000 >= dur {
+                self.set_cur_status(QStatus::Complete);
+                self.advance(true);
+                return;
+            }
+        }
+
+        // 4. Something else was picked in the Spotify app itself.
+        if self.external.as_ref().is_none_or(|e| e.uri != item.uri) {
+            self.log(format!("Spotify app is playing “{}”", display_name(&item)));
+        }
+        if self.current.is_some() && self.external.is_none() {
+            self.set_cur_status(QStatus::Stopped);
+        }
+        self.external = Some(item);
+        self.play = state;
+        self.pos_ms = p.progress_ms;
+        self.pos_at = Instant::now();
     }
 
     fn set_cur_status(&mut self, s: QStatus) {
@@ -613,9 +693,6 @@ impl App {
 
     /// Next queue index for in-order playback.
     fn peek_next(&self) -> Option<usize> {
-        if self.shuffle {
-            return None; // picked at random when the track ends
-        }
         let start = self.current.map(|c| c + 1).unwrap_or(0);
         (start..self.queue.len()).find(|&i| self.queue[i].status == QStatus::Queued).or_else(|| {
             if self.repeat {
@@ -626,38 +703,60 @@ impl App {
         })
     }
 
-    fn advance(&mut self, auto: bool) {
-        let next = if self.shuffle {
-            let mut pending: Vec<usize> =
-                (0..self.queue.len()).filter(|&i| self.queue[i].status == QStatus::Queued).collect();
-            if pending.is_empty() && self.repeat {
-                for q in &mut self.queue {
-                    if q.status == QStatus::Complete {
-                        q.status = QStatus::Queued;
-                    }
+    fn pick_next(&mut self) -> Option<usize> {
+        if !self.shuffle {
+            return self.peek_next();
+        }
+        let mut pending: Vec<usize> = (0..self.queue.len())
+            .filter(|&i| self.queue[i].status == QStatus::Queued && Some(i) != self.current)
+            .collect();
+        if pending.is_empty() && self.repeat {
+            for q in &mut self.queue {
+                if q.status == QStatus::Complete {
+                    q.status = QStatus::Queued;
                 }
-                pending = (0..self.queue.len())
-                    .filter(|&i| self.queue[i].status == QStatus::Queued && Some(i) != self.current)
-                    .collect();
             }
-            if pending.is_empty() {
-                None
-            } else {
-                let r = self.rand() as usize % pending.len();
-                Some(pending[r])
-            }
+            pending = (0..self.queue.len())
+                .filter(|&i| self.queue[i].status == QStatus::Queued && Some(i) != self.current)
+                .collect();
+        }
+        if pending.is_empty() {
+            None
         } else {
-            self.peek_next()
-        };
-        match next {
+            let r = self.rand() as usize % pending.len();
+            Some(pending[r])
+        }
+    }
+
+    fn advance(&mut self, auto: bool) {
+        match self.pick_next() {
             Some(i) => self.play_index(i),
             None if auto => {
                 self.play = PlayState::Stopped;
                 self.pos_ms = 0;
                 self.status = "Queue finished".into();
+                // Don't let Spotify's autoplay carry on behind our back.
+                self.send(Cmd::Pause);
             }
             None => {}
         }
+    }
+
+    /// Upcoming songs after `i`, in the order Zest will play them.
+    fn upcoming(&mut self, i: usize) -> Vec<String> {
+        let mut idx: Vec<usize> = (i + 1..self.queue.len())
+            .chain(0..i)
+            .filter(|&j| self.queue[j].status == QStatus::Queued)
+            .filter(|&j| j > i || self.repeat)
+            .collect();
+        if self.shuffle {
+            for k in (1..idx.len()).rev() {
+                let r = (self.rand() % (k as u64 + 1)) as usize;
+                idx.swap(k, r);
+            }
+        }
+        idx.truncate(60);
+        idx.into_iter().map(|j| self.queue[j].item.uri.clone()).collect()
     }
 
     fn play_index(&mut self, i: usize) {
@@ -668,19 +767,24 @@ impl App {
                 }
             }
         }
-        let Some(q) = self.queue.get_mut(i) else { return };
+        let Some(q) = self.queue.get(i) else { return };
         if !q.item.playable {
             return;
         }
-        q.status = QStatus::Connecting;
-        let uri = q.item.uri.clone();
         let name = display_name(&q.item);
+        let mut uris = vec![q.item.uri.clone()];
+        self.queue[i].status = QStatus::Connecting;
         self.current = Some(i);
+        // Hand Spotify the songs that follow too, so tracks flow without gaps.
+        uris.extend(self.upcoming(i));
         self.play = PlayState::Loading;
+        self.play_requested = Some(Instant::now());
+        self.external = None;
         self.pos_ms = 0;
+        self.last_progress = 0;
         self.pos_at = Instant::now();
         self.status = format!("Now playing: {name}");
-        self.send(Cmd::Play { uri, position_ms: 0 });
+        self.send(Cmd::Play { uris, position_ms: 0 });
     }
 
     fn make_q(&mut self, item: Item) -> QItem {
@@ -707,8 +811,9 @@ impl App {
             let q = self.make_q(it);
             self.queue.push(q);
         }
-        self.log(format!("Added {n} song(s) to Downloads"));
-        self.status = format!("Added {n} song(s) to Downloads");
+        let msg = if n == 1 { "Added 1 song to the queue".to_string() } else { format!("Added {n} songs to the queue") };
+        self.log(msg.clone());
+        self.status = msg;
         if self.current.is_none() || self.play == PlayState::Stopped {
             if let Some(i) = (0..self.queue.len()).find(|&i| self.queue[i].status == QStatus::Queued) {
                 self.play_index(i);
@@ -748,8 +853,23 @@ impl App {
 
     fn toggle_play(&mut self) {
         match self.play {
-            PlayState::Playing => self.send(Cmd::Pause),
-            PlayState::Paused => self.send(Cmd::Resume),
+            PlayState::Playing => {
+                self.send(Cmd::Pause);
+                self.pos_ms = self.position_ms();
+                self.pos_at = Instant::now();
+                self.play = PlayState::Paused;
+                if self.external.is_none() {
+                    self.set_cur_status(QStatus::Paused);
+                }
+            }
+            PlayState::Paused => {
+                self.send(Cmd::Resume);
+                self.pos_at = Instant::now();
+                self.play = PlayState::Playing;
+                if self.external.is_none() {
+                    self.set_cur_status(QStatus::Streaming);
+                }
+            }
             PlayState::Loading => {}
             PlayState::Stopped => match self.current {
                 Some(c) => self.play_index(c),
@@ -759,10 +879,16 @@ impl App {
     }
 
     fn stop(&mut self) {
-        self.send(Cmd::Stop);
+        if matches!(self.play, PlayState::Playing | PlayState::Loading) {
+            self.send(Cmd::Pause);
+        }
+        self.send(Cmd::Seek(0));
         self.play = PlayState::Stopped;
         self.pos_ms = 0;
-        self.set_cur_status(QStatus::Stopped);
+        self.last_progress = 0;
+        if self.external.is_none() {
+            self.set_cur_status(QStatus::Stopped);
+        }
     }
 
     fn prev(&mut self) {
@@ -782,10 +908,15 @@ impl App {
     fn position_ms(&self) -> u32 {
         let extra = if self.play == PlayState::Playing { self.pos_at.elapsed().as_millis() as u32 } else { 0 };
         let p = self.pos_ms.saturating_add(extra);
-        match self.current.and_then(|i| self.queue.get(i)) {
-            Some(q) if q.item.duration_ms > 0 => p.min(q.item.duration_ms as u32),
+        match self.shown_item() {
+            Some(it) if it.duration_ms > 0 => p.min(it.duration_ms as u32),
             _ => p,
         }
+    }
+
+    /// What the player shows: a song started in the Spotify app, or ours.
+    fn shown_item(&self) -> Option<&Item> {
+        self.external.as_ref().or_else(|| self.current.and_then(|i| self.queue.get(i)).map(|q| &q.item))
     }
 
     fn start_search(&mut self) {
@@ -968,11 +1099,6 @@ fn fmt_time(ms: u64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-fn fmt_size(ms: u64) -> String {
-    let bytes = ms as f64 / 1000.0 * (BITRATE_KBPS as f64 * 1000.0 / 8.0);
-    format!("{:.1} MB", bytes / 1_048_576.0)
-}
-
 fn fmt_count(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -987,7 +1113,7 @@ fn fmt_count(n: u64) -> String {
 
 fn type_label(it: &Item) -> &'static str {
     match it.kind {
-        Kind::Track => "ogg",
+        Kind::Track => "song",
         Kind::Album => "album",
         Kind::Artist => "artist",
         Kind::Playlist => "playlist",
@@ -1041,6 +1167,11 @@ impl eframe::App for App {
         }
         if self.auth == Auth::In {
             self.shortcuts(&ctx);
+            let fast = matches!(self.play, PlayState::Playing | PlayState::Loading);
+            if fast != self.poll_fast_sent {
+                self.poll_fast_sent = fast;
+                self.send(Cmd::PollFast(fast));
+            }
         }
         if matches!(self.play, PlayState::Playing | PlayState::Loading)
             || self.any_loading()
@@ -1133,8 +1264,8 @@ impl eframe::App for App {
                     });
                     ui.add_space(6.0);
                     ui.label(
-                        "Zest streams from your own Spotify account. Nothing is actually downloaded \
-                         or shared: the “Downloads” pane is your play queue.",
+                        "Zest is a retro front end for your Spotify account. Music streams through the \
+                         official Spotify app in the background; nothing is downloaded.",
                     );
                     ui.add_space(4.0);
                     ui.label(RichText::new("Shortcuts").strong());
@@ -1174,8 +1305,16 @@ impl App {
     fn menu_bar(&mut self, ui: &mut Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
-                if self.auth == Auth::In && ui.button("Sign Out").clicked() {
-                    self.send(Cmd::Logout);
+                if self.auth == Auth::In {
+                    if ui.button("Sign In Again").clicked() {
+                        self.send(Cmd::Login);
+                    }
+                    if ui.button("Sign Out").clicked() {
+                        self.send(Cmd::Logout);
+                    }
+                }
+                if ui.button("Change Spotify App (Client ID)…").clicked() {
+                    self.send(Cmd::ResetSetup);
                 }
                 if ui.button("Exit").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1257,11 +1396,49 @@ impl App {
             seg(ui, 190.0, &mut |ui| {
                 ui.add(egui::Label::new(RichText::new(&who).small()).truncate());
             });
+            if self.auth == Auth::In {
+                let name = self
+                    .device_sel
+                    .as_ref()
+                    .and_then(|id| self.devices.iter().find(|d| &d.id == id))
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "Spotify app (starts on play)".into());
+                let mut pick = None;
+                let mut refresh = false;
+                seg(ui, 230.0, &mut |ui| {
+                    ui.label(RichText::new("Speaker:").small());
+                    egui::ComboBox::from_id_salt("device")
+                        .selected_text(RichText::new(&name).small())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for d in &self.devices {
+                                let label = format!("{} ({})", d.name, d.kind);
+                                if ui.selectable_label(self.device_sel.as_deref() == Some(d.id.as_str()), label).clicked() {
+                                    pick = Some(d.id.clone());
+                                }
+                            }
+                            if self.devices.is_empty() {
+                                ui.label(RichText::new("No Spotify apps open").small());
+                            }
+                            ui.separator();
+                            if ui.button("Refresh list").clicked() {
+                                refresh = true;
+                            }
+                        });
+                });
+                if let Some(id) = pick {
+                    self.device_sel = Some(id.clone());
+                    self.send(Cmd::SelectDevice(id));
+                }
+                if refresh {
+                    self.send(Cmd::RefreshDevices);
+                }
+            }
             let lib = match self.liked_total {
                 Some(n) => format!("Library: {} liked songs", fmt_count(n)),
                 None => "Library: —".into(),
             };
-            seg(ui, 180.0, &mut |ui| {
+            seg(ui, 170.0, &mut |ui| {
                 ui.label(RichText::new(&lib).small());
             });
             let w = ui.available_width() - 2.0;
@@ -1272,7 +1449,111 @@ impl App {
         });
     }
 
+    fn setup_screen(&mut self, ui: &mut Ui) {
+        let avail = ui.max_rect();
+        let size = vec2(600.0f32.min(avail.width() - 20.0), 430.0f32.min(avail.height() - 20.0));
+        let r = Rect::from_center_size(avail.center(), size);
+        let p = ui.painter();
+        p.rect_filled(r.translate(vec2(4.0, 4.0)), 0.0, Color32::from_black_alpha(40));
+        p.rect_filled(r, 0.0, theme::PANEL);
+        p.rect_stroke(r, 0.0, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+        let mut ui = child(ui, r, Layout::top_down(Align::Min));
+        theme::title_bar(&mut ui, "Zest — One-Time Setup");
+        let mut ui = child(&mut ui, r.shrink2(vec2(18.0, 0.0)).with_min_y(r.top() + 34.0), Layout::top_down(Align::Min));
+        ui.horizontal(|ui| {
+            let (lr, _) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
+            theme::logo(ui.painter(), lr.center(), 21.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Connect Zest to Spotify").font(theme::bold(17.0)));
+                ui.label(
+                    RichText::new("Free, about two minutes, and only needed once.").color(theme::TEXT_DIM),
+                );
+            });
+        });
+        ui.add_space(6.0);
+        ui.label(
+            "Zest plays your music through the official Spotify app and needs its own \
+             connection to Spotify. Spotify asks you to create that yourself:",
+        );
+        ui.add_space(8.0);
+
+        let step = |ui: &mut Ui, n: &str, text: &str| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(n).font(theme::bold(13.0)).color(theme::LIME_DARK));
+                ui.label(text);
+            });
+        };
+        step(&mut ui, "1.", "Open the Spotify developer dashboard and log in with your Spotify account.");
+        ui.horizontal(|ui| {
+            ui.add_space(18.0);
+            if ui.button("Open Developer Dashboard").clicked() {
+                let _ = open::that("https://developer.spotify.com/dashboard");
+            }
+        });
+        ui.add_space(4.0);
+        step(
+            &mut ui,
+            "2.",
+            "Click “Create app”. Any name and description work (e.g. “Zest”). Under Redirect URIs, add exactly:",
+        );
+        ui.horizontal(|ui| {
+            ui.add_space(18.0);
+            let mut uri = self.redirect_uri.clone();
+            ui.add(egui::TextEdit::singleline(&mut uri).font(egui::TextStyle::Monospace).desired_width(260.0));
+            if ui.button("Copy").clicked() {
+                self.copy_buf = Some(self.redirect_uri.clone());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(18.0);
+            ui.label("Tick “Web API”, accept the terms, and click Save.");
+        });
+        ui.add_space(4.0);
+        step(&mut ui, "3.", "Open the app's Settings, copy its Client ID and paste it here:");
+        let id = self.client_id_input.trim().to_string();
+        let valid = id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit());
+        let mut go = false;
+        ui.horizontal(|ui| {
+            ui.add_space(18.0);
+            let te = ui.add(
+                egui::TextEdit::singleline(&mut self.client_id_input)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(300.0)
+                    .hint_text("32-character Client ID"),
+            );
+            go |= te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && valid;
+            let btn = egui::Button::new(RichText::new("Save & Sign In").strong().color(Color32::WHITE))
+                .fill(if valid { theme::LIME_DARK } else { Color32::from_gray(0xA8) });
+            go |= ui.add_enabled(valid, btn).clicked();
+        });
+        if !id.is_empty() && !valid {
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                ui.label(RichText::new("A Client ID is 32 letters and numbers (0–9, a–f).").small().color(theme::ERROR));
+            });
+        }
+        if let Auth::Failed(e) = &self.auth {
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(e).color(theme::ERROR)).wrap());
+        }
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(
+                "Playback needs Spotify Premium and the Spotify app installed on this computer \
+                 (Zest opens it in the background for you). The Client ID is saved in ~/.config/zest/.",
+            )
+            .small()
+            .color(theme::TEXT_DIM),
+        );
+        if go {
+            self.send(Cmd::SetClientId(id));
+        }
+    }
+
     fn login_screen(&mut self, ui: &mut Ui) {
+        if self.auth == Auth::NeedSetup {
+            return self.setup_screen(ui);
+        }
         let avail = ui.max_rect();
         let size = vec2(470.0, 340.0);
         let r = Rect::from_center_size(avail.center() - vec2(0.0, 20.0), size);
@@ -1336,8 +1617,11 @@ impl App {
                         .small()
                         .color(theme::TEXT_DIM),
                 );
+                if ui.small_button("Use a different Spotify app (Client ID)…").clicked() {
+                    self.send(Cmd::ResetSetup);
+                }
             }
-            Auth::In => {}
+            Auth::In | Auth::NeedSetup => {}
         }
     }
 
@@ -1349,8 +1633,8 @@ impl App {
             ui.vertical(|ui| {
                 ui.add_space(10.0);
                 ui.label(RichText::new("Zest").font(theme::bold(24.0)).color(theme::LIME_DARK));
-                ui.label(RichText::new("open music sharing*").small().color(theme::TEXT_DIM))
-                    .on_hover_text("*not really. It streams your own Spotify account.");
+                ui.label(RichText::new("retro music streaming").small().color(theme::TEXT_DIM))
+                    .on_hover_text("Streams your Spotify account through the Spotify app. Nothing is downloaded.");
             });
             ui.add_space(18.0);
             for (p, label) in [(Page::Search, "Search"), (Page::Library, "Library"), (Page::Monitor, "Monitor")] {
@@ -1400,7 +1684,7 @@ impl App {
         let p = ui.painter().clone();
         p.rect_filled(lcd, 2.0, theme::LCD_BG);
         p.rect_stroke(lcd, 2.0, Stroke::new(1.0, Color32::from_gray(0x55)), StrokeKind::Inside);
-        let cur = self.current.and_then(|i| self.queue.get(i)).map(|q| q.item.clone());
+        let cur = self.shown_item().cloned();
         let pos = self.position_ms();
         let (title, dur) = match &cur {
             Some(it) => (display_name(it), it.duration_ms),
@@ -1463,14 +1747,14 @@ impl App {
         speaker_icon(&p, spk, self.volume);
         let vr = Rect::from_min_size(egui::pos2(spk.right() + 2.0, row_y), vec2(vol_w, 18.0));
         let mut vui = child(&mut ui, vr, Layout::left_to_right(Align::Center));
-        let vf = self.volume as f32 / u16::MAX as f32;
+        let vf = self.volume as f32 / 100.0;
         let (vresp, vh) = theme::scrub(&mut vui, vr.size(), vf, theme::LIME_DARK);
+        self.vol_dragging = vresp.is_pointer_button_down_on();
         if let Some(f) = vh {
-            let v = (f * u16::MAX as f32) as u16;
-            if v != self.volume {
-                self.volume = v;
-                self.send(Cmd::Volume(v));
-            }
+            self.volume = (f * 100.0).round() as u8;
+        }
+        if vresp.drag_stopped() || vresp.clicked() {
+            self.send(Cmd::Volume(self.volume));
         }
         vresp.on_hover_text(format!("Volume {:.0}%", vf * 100.0));
     }
@@ -1600,10 +1884,10 @@ impl App {
         let mut fui = child(ui, footer_rect, Layout::left_to_right(Align::Center));
         let sel = t.selected_item().cloned();
         let is_track = sel.as_ref().is_some_and(|s| s.kind == Kind::Track);
-        let main_label = if is_track || sel.is_none() { "Download" } else { "Browse" };
+        let main_label = if is_track || sel.is_none() { "Add to Queue" } else { "Browse" };
         if fui
             .add_enabled(sel.is_some(), egui::Button::new(main_label))
-            .on_hover_text("Add the selected song to the Downloads queue")
+            .on_hover_text("Line the selected song up to play after the current one")
             .clicked()
         {
             if let Some(s) = sel.clone() {
@@ -1627,7 +1911,7 @@ impl App {
             }
         }
         if fui
-            .add_enabled(t.kind == Kind::Track && !t.items.is_empty(), egui::Button::new("Download All"))
+            .add_enabled(t.kind == Kind::Track && !t.items.is_empty(), egui::Button::new("Queue All"))
             .clicked()
         {
             actions.push(Action::Enqueue(t.view().iter().map(|&i| t.items[i].clone()).collect()));
@@ -1756,7 +2040,7 @@ impl App {
             actions.push(Action::PlayAll(list.clone(), 0));
         }
         let sel = t.selected_item().cloned();
-        if fui.add_enabled(sel.is_some(), egui::Button::new("Download")).clicked() {
+        if fui.add_enabled(sel.is_some(), egui::Button::new("Add to Queue")).clicked() {
             if let Some(s) = sel.clone() {
                 actions.push(Action::Enqueue(vec![s]));
             }
@@ -1787,7 +2071,7 @@ impl App {
 
     fn downloads(&mut self, ui: &mut Ui) {
         let active = self.queue.iter().filter(|q| q.status.active()).count();
-        theme::title_bar(ui, &format!("Downloads  ({active} active, {} total)", self.queue.len()));
+        theme::title_bar(ui, &format!("Now Streaming  ({active} up next, {} in queue)", self.queue.len()));
         let avail = ui.available_rect_before_wrap();
         // Claim the whole area so the resizable panel keeps its height.
         ui.allocate_rect(avail, Sense::hover());
@@ -1814,13 +2098,12 @@ impl App {
                 .auto_shrink(false)
                 .cell_layout(Layout::left_to_right(Align::Center))
                 .column(Column::remainder().at_least(160.0).clip(true))
-                .column(Column::initial(70.0))
+                .column(Column::initial(180.0).clip(true))
                 .column(Column::initial(95.0))
                 .column(Column::initial(170.0))
                 .column(Column::initial(70.0))
-                .column(Column::initial(70.0))
                 .header(20.0, |mut h| {
-                    for t in ["Name", "Size", "Status", "Progress", "Time", "Bitrate"] {
+                    for t in ["Name", "Album", "Status", "Progress", "Time"] {
                         h.col(|ui| {
                             ui.label(RichText::new(t).strong());
                         });
@@ -1840,7 +2123,7 @@ impl App {
                             _ => 0.0,
                         };
                         row.col(|ui| {
-                            let txt = RichText::new(format!("{}.ogg", display_name(&q.item)));
+                            let txt = RichText::new(display_name(&q.item));
                             let txt = if is_cur {
                                 txt.color(theme::LIME_DARK).strong()
                             } else if !q.status.active() {
@@ -1851,7 +2134,7 @@ impl App {
                             ui.add(egui::Label::new(txt).truncate().selectable(false));
                         });
                         row.col(|ui| {
-                            ui.label(fmt_size(q.item.duration_ms));
+                            ui.add(egui::Label::new(RichText::new(&q.item.album).color(theme::TEXT_DIM)).truncate());
                         });
                         row.col(|ui| {
                             let c = match q.status {
@@ -1886,9 +2169,6 @@ impl App {
                                 ui.label(fmt_time(q.item.duration_ms));
                             }
                         });
-                        row.col(|ui| {
-                            ui.label(format!("{BITRATE_KBPS} kbps"));
-                        });
                         let resp = row.response();
                         if resp.clicked() || resp.secondary_clicked() {
                             select = Some(q.key);
@@ -1912,7 +2192,7 @@ impl App {
                 tui.painter().text(
                     table_rect.center(),
                     Align2::CENTER_CENTER,
-                    "Nothing here yet. Double-click a search result, or select one and click Download.",
+                    "Nothing queued yet. Double-click a song to play it, or select one and click Add to Queue.",
                     egui::FontId::proportional(12.0),
                     theme::TEXT_DIM,
                 );
@@ -1981,7 +2261,7 @@ impl App {
             Some(c) if c == i => {
                 // Removing the playing song: stop, then carry on with whatever
                 // followed it.
-                self.send(Cmd::Stop);
+                self.send(Cmd::Pause);
                 self.play = PlayState::Stopped;
                 self.pos_ms = 0;
                 self.current = i.checked_sub(1);
@@ -2010,13 +2290,15 @@ impl App {
                         let year = if q.item.year.is_empty() { String::new() } else { format!(" ({})", q.item.year) };
                         ui.label(RichText::new(format!("{}{year}", q.item.album)).color(theme::TEXT_DIM));
                         ui.add_space(4.0);
+                        let via = self
+                            .device_sel
+                            .as_ref()
+                            .and_then(|id| self.devices.iter().find(|d| &d.id == id))
+                            .map(|d| format!("streaming through the Spotify app on “{}”", d.name))
+                            .unwrap_or_else(|| "streaming through the Spotify app".into());
                         ui.label(
-                            RichText::new(format!(
-                                "Ogg Vorbis · {BITRATE_KBPS} kbps · {} · {}",
-                                fmt_time(q.item.duration_ms),
-                                q.status.label()
-                            ))
-                            .small(),
+                            RichText::new(format!("{} · {} · {via}", fmt_time(q.item.duration_ms), q.status.label()))
+                                .small(),
                         );
                         ui.hyperlink_to("Open in Spotify on the web", open_url_for(&q.item.uri));
                     }
@@ -2041,7 +2323,7 @@ impl App {
     }
 }
 
-fn speaker_icon(p: &egui::Painter, r: Rect, vol: u16) {
+fn speaker_icon(p: &egui::Painter, r: Rect, vol: u8) {
     let c = r.center();
     let g = theme::TEXT;
     p.rect_filled(Rect::from_center_size(c + vec2(-4.0, 0.0), vec2(4.0, 6.0)), 0.0, g);
@@ -2053,7 +2335,7 @@ fn speaker_icon(p: &egui::Painter, r: Rect, vol: u16) {
     if vol > 0 {
         p.line_segment([c + vec2(5.0, -3.0), c + vec2(5.0, 3.0)], Stroke::new(1.2, g));
     }
-    if vol > u16::MAX / 2 {
+    if vol > 50 {
         p.line_segment([c + vec2(7.5, -5.0), c + vec2(7.5, 5.0)], Stroke::new(1.2, g));
     }
 }
@@ -2188,9 +2470,7 @@ fn results_table(ui: &mut Ui, t: &ResultTab, now_uri: Option<&str>, tref: TabRef
             Col::Quality => Column::initial(62.0).at_least(50.0),
             Col::Name => Column::initial(300.0).at_least(120.0).clip(true),
             Col::Type => Column::initial(56.0),
-            Col::Size => Column::initial(66.0),
             Col::Length => Column::initial(52.0),
-            Col::Bitrate => Column::initial(66.0),
             Col::Artist => Column::initial(170.0).clip(true),
             Col::Album => Column::initial(190.0).clip(true),
             Col::Year => Column::initial(46.0),
@@ -2252,14 +2532,8 @@ fn results_table(ui: &mut Ui, t: &ResultTab, now_uri: Option<&str>, tref: TabRef
                         Col::Type => {
                             ui.add(txt(type_label(it).into()));
                         }
-                        Col::Size => {
-                            ui.add(txt(fmt_size(it.duration_ms)));
-                        }
                         Col::Length => {
                             ui.add(txt(fmt_time(it.duration_ms)));
-                        }
-                        Col::Bitrate => {
-                            ui.add(txt(format!("{BITRATE_KBPS} kbps")));
                         }
                         Col::Artist => {
                             ui.add(txt(it.artist.clone()));
@@ -2290,7 +2564,7 @@ fn results_table(ui: &mut Ui, t: &ResultTab, now_uri: Option<&str>, tref: TabRef
                             actions.push(Action::PlayNow(it.clone()));
                             ui.close();
                         }
-                        if ui.add_enabled(it.playable, egui::Button::new("Download (add to queue)")).clicked() {
+                        if ui.add_enabled(it.playable, egui::Button::new("Add to Queue")).clicked() {
                             actions.push(Action::Enqueue(vec![it.clone()]));
                             ui.close();
                         }
