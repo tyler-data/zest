@@ -90,7 +90,6 @@ pub struct Device {
 pub struct Playback {
     pub is_playing: bool,
     pub progress_ms: u32,
-    pub device_id: String,
     pub volume: Option<u8>,
     pub item: Option<Item>,
 }
@@ -277,7 +276,6 @@ impl Api {
             Playback {
                 is_playing: v.get("is_playing").and_then(Value::as_bool).unwrap_or(false),
                 progress_ms: v.get("progress_ms").and_then(Value::as_u64).unwrap_or(0) as u32,
-                device_id: v.get("device").map(|d| s(d, "id")).unwrap_or_default(),
                 volume: v
                     .get("device")
                     .and_then(|d| d.get("volume_percent"))

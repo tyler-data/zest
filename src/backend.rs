@@ -1,9 +1,11 @@
-//! Async backend. Zest doesn't decode audio itself: it plays music through the
-//! official Spotify app (Spotify Connect), remote-controlled via the Web API.
+//! Async backend: Web API (search, library) plus playback through Zest's own
+//! player, Spotify Soloist (see `engine.rs`).
 //! The UI talks to it with [`Cmd`]s and receives [`Ev`]s.
 
 use crate::api::{Api, ApiError, Device, Item, Kind, Playback};
-use anyhow::{anyhow, bail, Context as _, Result};
+use crate::engine::{Engine, EngineState};
+use serde_json::json;
+use anyhow::{anyhow, bail, Result};
 use librespot_oauth::{OAuthClient, OAuthClientBuilder};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -52,6 +54,12 @@ pub enum Cmd {
     SelectDevice(String),
     /// Poll playback quickly (while something is playing).
     PollFast(bool),
+    /// Save the user's Spotify Soloist API key, then start the player.
+    SaveSoloistKey(String),
+    /// Look for / restart Zest's player (after installing or updating Soloist).
+    EngineRetry,
+    /// Zest is closing.
+    Shutdown,
 }
 
 #[derive(Debug)]
@@ -69,6 +77,7 @@ pub enum Ev {
     Devices { list: Vec<Device>, selected: Option<String> },
     Playback(Option<Playback>),
     PlayFailed(String),
+    Engine(EngineState),
     Log(String),
 }
 
@@ -211,13 +220,14 @@ struct Backend {
     background: Vec<tokio::task::AbortHandle>,
     fast: Arc<AtomicBool>,
     poke: Arc<Notify>,
+    engine: Arc<Engine>,
 }
 
 impl Backend {
     fn new(ui: UiLink) -> Self {
         let (login_tx, login_rx) = tokio::sync::mpsc::unbounded_channel();
         Backend {
-            ui,
+            ui: ui.clone(),
             web: None,
             config: load_json(&config_path()).unwrap_or_default(),
             login_pending: false,
@@ -229,6 +239,7 @@ impl Backend {
             background: vec![],
             fast: Arc::new(AtomicBool::new(false)),
             poke: Arc::new(Notify::new()),
+            engine: Engine::start(ui.clone()),
         }
     }
 
@@ -426,6 +437,20 @@ impl Backend {
                     h.abort();
                 }
             }
+            Cmd::SaveSoloistKey(key) => {
+                let (ui, engine) = (self.ui.clone(), self.engine.clone());
+                tokio::spawn(async move {
+                    match crate::engine::save_api_key(&key).await {
+                        Ok(()) => {
+                            ui.send(Ev::Status("Soloist key saved. Starting Zest's player…".into()));
+                            engine.retry();
+                        }
+                        Err(e) => ui.send(Ev::Status(format!("{e:#}"))),
+                    }
+                });
+            }
+            Cmd::EngineRetry => self.engine.retry(),
+            Cmd::Shutdown => self.engine.shutdown(),
             Cmd::PollFast(f) => {
                 self.fast.store(f, Ordering::Relaxed);
                 self.poke.notify_one();
@@ -497,8 +522,8 @@ impl Backend {
         let player = Arc::new(Player {
             web: web.clone(),
             ui: self.ui.clone(),
+            engine: self.engine.clone(),
             device: Mutex::new(None),
-            last_launch: Mutex::new(None),
             poke: self.poke.clone(),
         });
         let h = tokio::spawn(player.clone().run(prx));
@@ -506,7 +531,8 @@ impl Backend {
         self.player_tx = Some(ptx.clone());
         let _ = ptx.send(Cmd::RefreshDevices);
 
-        // Poller: mirrors the Spotify app's playback state into the UI.
+        // Poller: mirrors playback on *other* speakers via the Web API. Zest's own
+        // player pushes its state over its local connection instead.
         let (ui, fast, poke) = (self.ui.clone(), self.fast.clone(), self.poke.clone());
         let h = tokio::spawn(async move {
             loop {
@@ -515,17 +541,15 @@ impl Backend {
                     _ = tokio::time::sleep(Duration::from_millis(wait)) => {}
                     _ = poke.notified() => {}
                 }
+                if player.remote().is_none() {
+                    continue;
+                }
                 let res = match web.token().await {
                     Ok(t) => web.api.playback(&t).await,
                     Err(e) => Err(e),
                 };
                 match res {
                     Ok(p) => {
-                        if let Some(p) = &p {
-                            if !p.device_id.is_empty() {
-                                *player.device.lock().unwrap() = Some(p.device_id.clone());
-                            }
-                        }
                         ui.send(Ev::Playback(p));
                     }
                     Err(e) => {
@@ -576,11 +600,16 @@ impl Backend {
 
 // ───────────────────────────── player worker ─────────────────────────────
 
+/// Speaker-menu id for Zest's own player (Soloist).
+pub const ENGINE_DEVICE: &str = "zest-player";
+
 struct Player {
     web: Arc<Web>,
     ui: UiLink,
+    engine: Arc<Engine>,
+    /// `None` = Zest's own player; otherwise a Spotify Connect device id
+    /// the user picked in the Speaker menu.
     device: Mutex<Option<String>>,
-    last_launch: Mutex<Option<Instant>>,
     poke: Arc<Notify>,
 }
 
@@ -600,166 +629,122 @@ impl Player {
         }
     }
 
+    fn remote(&self) -> Option<String> {
+        self.device.lock().unwrap().clone()
+    }
+
+    fn remote_q(dev: &str) -> Vec<(&'static str, String)> {
+        vec![("device_id", dev.to_string())]
+    }
+
+    /// Zest's player as the Web API sees it (lets us hand it a whole list).
+    async fn engine_web_device(&self, tok: &str) -> Option<Device> {
+        let list = self.web.api.devices(tok).await.ok()?;
+        list.into_iter().find(|d| d.name.eq_ignore_ascii_case(&self.engine.name))
+    }
+
     async fn handle(&self, cmd: Cmd) -> Result<()> {
         let tok = self.web.token().await?;
         let api = &self.web.api;
+        let remote = self.remote();
         match cmd {
             Cmd::Play { uris, position_ms } => {
-                let dev = self.ensure_device().await?;
-                match api.play(&tok, &dev, &uris, position_ms).await {
-                    Err(e) if api_status(&e) == Some(404) => {
-                        // The device went away; find (or start) one and retry once.
-                        *self.device.lock().unwrap() = None;
-                        let dev = self.ensure_device().await?;
-                        api.play(&tok, &dev, &uris, position_ms).await?;
+                if let Some(dev) = remote {
+                    match api.play(&tok, &dev, &uris, position_ms).await {
+                        Err(e) if api_status(&e) == Some(404) => {
+                            *self.device.lock().unwrap() = None;
+                            self.ui.send(Ev::Log("That speaker went away; switching to Zest's player.".into()));
+                            self.ui.send(Ev::Devices { list: vec![], selected: None });
+                        }
+                        r => return r,
                     }
-                    r => r?,
+                }
+                if !self.engine.is_ready() {
+                    bail!(crate::engine::NotReady);
+                }
+                // Preferred: hand the whole list to Zest's player via the Web API,
+                // so songs flow into each other without gaps.
+                if let Some(d) = self.engine_web_device(&tok).await {
+                    match api.play(&tok, &d.id, &uris, position_ms).await {
+                        Ok(()) => return Ok(()),
+                        Err(e) => log::info!("Web API play on Zest's player failed ({e:#}); using local control"),
+                    }
+                }
+                // Fallback: local control, one song at a time.
+                let first = uris.first().ok_or_else(|| anyhow!("nothing to play"))?;
+                self.engine.command("play", json!({ "uri": first }))?;
+                if position_ms > 0 {
+                    self.engine.command("seek", json!({ "position_ms": position_ms }))?;
                 }
             }
-            Cmd::Pause => api.player_cmd(&tok, Method::PUT, "/me/player/pause", &self.dev_q()).await?,
-            Cmd::Resume => api.player_cmd(&tok, Method::PUT, "/me/player/play", &self.dev_q()).await?,
-            Cmd::Seek(ms) => {
-                let mut q = self.dev_q();
-                q.push(("position_ms", ms.to_string()));
-                api.player_cmd(&tok, Method::PUT, "/me/player/seek", &q).await?
-            }
-            Cmd::Volume(v) => {
-                let mut q = self.dev_q();
-                q.push(("volume_percent", v.min(100).to_string()));
-                api.player_cmd(&tok, Method::PUT, "/me/player/volume", &q).await?
-            }
+            Cmd::Pause => match remote {
+                Some(d) => api.player_cmd(&tok, Method::PUT, "/me/player/pause", &Self::remote_q(&d)).await?,
+                None => self.engine.command("pause", json!({}))?,
+            },
+            Cmd::Resume => match remote {
+                Some(d) => api.player_cmd(&tok, Method::PUT, "/me/player/play", &Self::remote_q(&d)).await?,
+                None => self.engine.command("play", json!({}))?,
+            },
+            Cmd::Seek(ms) => match remote {
+                Some(d) => {
+                    let mut q = Self::remote_q(&d);
+                    q.push(("position_ms", ms.to_string()));
+                    api.player_cmd(&tok, Method::PUT, "/me/player/seek", &q).await?
+                }
+                None => self.engine.command("seek", json!({ "position_ms": ms }))?,
+            },
+            Cmd::Volume(v) => match remote {
+                Some(d) => {
+                    let mut q = Self::remote_q(&d);
+                    q.push(("volume_percent", v.min(100).to_string()));
+                    api.player_cmd(&tok, Method::PUT, "/me/player/volume", &q).await?
+                }
+                None => self.engine.command("set_volume", json!({ "volume": v.min(100) }))?,
+            },
             Cmd::RefreshDevices => {
-                let list = api.devices(&tok).await?;
-                let mut sel = self.current_device();
-                if sel.as_ref().is_none_or(|s| !list.iter().any(|d| &d.id == s)) {
-                    sel = pick_device(&list).map(|d| d.id.clone());
-                    *self.device.lock().unwrap() = sel.clone();
+                let list: Vec<Device> = api
+                    .devices(&tok)
+                    .await?
+                    .into_iter()
+                    .filter(|d| !d.name.eq_ignore_ascii_case(&self.engine.name))
+                    .collect();
+                let mut sel = self.remote();
+                if sel.as_ref().is_some_and(|s| !list.iter().any(|d| &d.id == s)) {
+                    sel = None;
+                    *self.device.lock().unwrap() = None;
                 }
                 self.ui.send(Ev::Devices { list, selected: sel });
             }
             Cmd::SelectDevice(id) => {
-                *self.device.lock().unwrap() = Some(id.clone());
-                // Move playback over if something is playing; ignore "nothing to transfer".
-                if let Err(e) = api.transfer(&tok, &id, false).await {
-                    log::info!("transfer: {e:#}");
+                if id == ENGINE_DEVICE {
+                    *self.device.lock().unwrap() = None;
+                    // Bring playback home if it was on another speaker.
+                    if remote.is_some() {
+                        if let Some(d) = self.engine_web_device(&tok).await {
+                            if let Err(e) = api.transfer(&tok, &d.id, false).await {
+                                log::info!("transfer to Zest's player: {e:#}");
+                            }
+                        }
+                    }
+                } else {
+                    *self.device.lock().unwrap() = Some(id.clone());
+                    if let Err(e) = api.transfer(&tok, &id, false).await {
+                        log::info!("transfer: {e:#}");
+                    }
                 }
-                let list = api.devices(&tok).await.unwrap_or_default();
-                self.ui.send(Ev::Devices { list, selected: Some(id) });
+                let list = api
+                    .devices(&tok)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|d| !d.name.eq_ignore_ascii_case(&self.engine.name))
+                    .collect();
+                self.ui.send(Ev::Devices { list, selected: self.remote() });
             }
             _ => {}
         }
         Ok(())
     }
-
-    fn current_device(&self) -> Option<String> {
-        self.device.lock().unwrap().clone()
-    }
-
-    fn dev_q(&self) -> Vec<(&'static str, String)> {
-        self.current_device().map(|d| vec![("device_id", d)]).unwrap_or_default()
-    }
-
-    /// A Spotify app to play through. Starts the desktop app if none is running.
-    async fn ensure_device(&self) -> Result<String> {
-        if let Some(d) = self.current_device() {
-            return Ok(d);
-        }
-        let tok = self.web.token().await?;
-        let list = self.web.api.devices(&tok).await?;
-        if let Some(d) = pick_device(&list) {
-            let id = d.id.clone();
-            *self.device.lock().unwrap() = Some(id.clone());
-            self.ui.send(Ev::Devices { list, selected: Some(id.clone()) });
-            return Ok(id);
-        }
-        let recently = self.last_launch.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(60));
-        if !recently {
-            launch_spotify_app().context(
-                "No Spotify app is open to play through, and the Spotify desktop app couldn't be started. \
-                 Install Spotify (e.g. `flatpak install flathub com.spotify.Client`) or open it on any device",
-            )?;
-            *self.last_launch.lock().unwrap() = Some(Instant::now());
-            // The Spotify app ignores --minimized on Linux; tuck its window away
-            // once it appears (it sometimes re-shows itself while loading).
-            tokio::task::spawn_blocking(|| {
-                let mut seen = 0;
-                for _ in 0..40 {
-                    std::thread::sleep(Duration::from_millis(500));
-                    if crate::x11::minimize_spotify_windows() > 0 {
-                        seen += 1;
-                        if seen >= 6 {
-                            break;
-                        }
-                    }
-                }
-            });
-        }
-        self.ui.send(Ev::Status("Starting the Spotify app to play through…".into()));
-        for _ in 0..40 {
-            tokio::time::sleep(Duration::from_millis(750)).await;
-            let tok = self.web.token().await?;
-            let list = self.web.api.devices(&tok).await?;
-            if let Some(d) = pick_device(&list) {
-                let id = d.id.clone();
-                let name = d.name.clone();
-                *self.device.lock().unwrap() = Some(id.clone());
-                self.ui.send(Ev::Devices { list, selected: Some(id.clone()) });
-                self.ui.send(Ev::Status(format!("Playing through “{name}”")));
-                return Ok(id);
-            }
-        }
-        bail!(
-            "The Spotify app didn't show up as a speaker. Open the Spotify app, make sure it's signed in \
-             to the same account, then try again."
-        )
-    }
-}
-
-fn hostname() -> String {
-    std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default()
-}
-
-/// Prefer whatever is already playing, then this computer, then any computer.
-fn pick_device(list: &[Device]) -> Option<&Device> {
-    let host = hostname().to_lowercase();
-    list.iter()
-        .find(|d| d.active)
-        .or_else(|| list.iter().find(|d| d.kind == "Computer" && !host.is_empty() && d.name.to_lowercase() == host))
-        .or_else(|| list.iter().find(|d| d.kind == "Computer"))
-        .or_else(|| list.first())
-}
-
-fn launch_spotify_app() -> Result<()> {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    let in_path = |b: &str| {
-        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(b).is_file()))
-    };
-    let mut cmd = if in_path("spotify") {
-        Command::new("spotify")
-    } else if in_path("flatpak")
-        && Command::new("flatpak")
-            .args(["info", "com.spotify.Client"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    {
-        let mut c = Command::new("flatpak");
-        c.args(["run", "com.spotify.Client"]);
-        c
-    } else if std::path::Path::new("/snap/bin/spotify").exists() {
-        Command::new("/snap/bin/spotify")
-    } else {
-        bail!("Spotify desktop app not found");
-    };
-    cmd.arg("--minimized")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0) // keep running if Zest exits
-        .spawn()?;
-    Ok(())
 }
 
 /// Turn API errors into something a person can act on.
@@ -778,7 +763,7 @@ fn friendly(e: &anyhow::Error) -> String {
                     .into()
             }
             403 if m.contains("restriction") => "Spotify didn't allow that right now (restriction violated).".into(),
-            404 if m.contains("device") => "No active Spotify app found. Open Spotify and try again.".into(),
+            404 if m.contains("device") => "That speaker isn't available any more. Pick another in the Speaker menu.".into(),
             429 => "Spotify is rate-limiting requests. Wait a minute and try again.".into(),
             _ => a.to_string(),
         };

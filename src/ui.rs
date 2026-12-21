@@ -2,7 +2,8 @@
 
 use crate::api::{Item, Kind};
 use crate::api::{Device, Playback};
-use crate::backend::{Cmd, Ev, TabId};
+use crate::backend::{Cmd, Ev, TabId, ENGINE_DEVICE};
+use crate::engine::EngineState;
 use crate::theme::{self, Glyph};
 use eframe::egui::{
     self, vec2, Align, Align2, Color32, CornerRadius, Key, Layout, Rect, RichText, Sense, Stroke,
@@ -267,12 +268,14 @@ pub struct App {
     play_requested: Option<Instant>,
     /// Furthest position seen for the current track (to spot its natural end).
     last_progress: u32,
-    /// Something not started by Zest is playing in the Spotify app.
+    /// Something not started by Zest is playing (picked on another device).
     external: Option<Item>,
     poll_fast_sent: bool,
     devices: Vec<Device>,
     device_sel: Option<String>,
     client_id_input: String,
+    soloist_key_input: String,
+    engine: EngineState,
     redirect_uri: String,
     repeat: bool,
     rng: u64,
@@ -290,8 +293,9 @@ impl Drop for App {
         // Closing Zest stops the music, like closing any player would.
         if matches!(self.play, PlayState::Playing | PlayState::Loading) {
             let _ = self.cmd.send(Cmd::Pause);
-            std::thread::sleep(Duration::from_millis(700));
         }
+        let _ = self.cmd.send(Cmd::Shutdown);
+        std::thread::sleep(Duration::from_millis(600));
         if let Some(rt) = self.rt.take() {
             rt.shutdown_timeout(Duration::from_millis(300));
         }
@@ -445,6 +449,8 @@ impl App {
             devices: vec![],
             device_sel: None,
             client_id_input: String::new(),
+            soloist_key_input: String::new(),
+            engine: EngineState::Starting,
             redirect_uri: crate::backend::redirect_uri(),
             shuffle: false,
             repeat: false,
@@ -500,10 +506,20 @@ impl App {
                     self.redirect_uri = redirect_uri;
                     self.status = "One-time setup needed".into();
                 }
+                Ev::Engine(state) => {
+                    let msg = match &state {
+                        EngineState::Starting => "Starting Zest's player…".to_string(),
+                        EngineState::Missing => "Zest's player (Spotify Soloist) isn't installed".into(),
+                        EngineState::NeedKey => "Zest's player needs your Soloist key".into(),
+                        EngineState::NeedPairing { name } => format!("Zest's player “{name}” is waiting for its one-time sign-in"),
+                        EngineState::Ready { name } => format!("Zest's player “{name}” is ready"),
+                        EngineState::Expired => "Zest's player build expired; download the latest Soloist".into(),
+                        EngineState::Failed(e) => format!("Zest's player stopped: {e}"),
+                    };
+                    self.log(msg);
+                    self.engine = state;
+                }
                 Ev::Devices { list, selected } => {
-                    if list.is_empty() {
-                        self.log("No Spotify app is open yet. Zest will start one when you press play.");
-                    }
                     self.devices = list;
                     self.device_sel = selected;
                 }
@@ -590,7 +606,7 @@ impl App {
         self.current.and_then(|i| self.queue.get(i)).map(|q| q.item.uri.as_str())
     }
 
-    /// Mirror the Spotify app's state into Zest's queue and player.
+    /// Mirror the player's state into Zest's queue and player bar.
     fn on_playback(&mut self, p: Option<Playback>) {
         let grace = self.play_requested.is_some_and(|t| t.elapsed() < Duration::from_secs(7));
         let Some(p) = p else {
@@ -652,7 +668,7 @@ impl App {
             return;
         }
         if grace {
-            return; // our play request hasn't reached the Spotify app yet
+            return; // our play request hasn't taken effect yet
         }
 
         // 3. Our song ended and Spotify wandered off (autoplay): resume our queue.
@@ -665,9 +681,9 @@ impl App {
             }
         }
 
-        // 4. Something else was picked in the Spotify app itself.
+        // 4. Something else was picked from another Spotify app (e.g. a phone).
         if self.external.as_ref().is_none_or(|e| e.uri != item.uri) {
-            self.log(format!("Spotify app is playing “{}”", display_name(&item)));
+            self.log(format!("Now playing “{}” (picked outside Zest)", display_name(&item)));
         }
         if self.current.is_some() && self.external.is_none() {
             self.set_cur_status(QStatus::Stopped);
@@ -914,7 +930,7 @@ impl App {
         }
     }
 
-    /// What the player shows: a song started in the Spotify app, or ours.
+    /// What the player shows: a song picked outside Zest, or ours.
     fn shown_item(&self) -> Option<&Item> {
         self.external.as_ref().or_else(|| self.current.and_then(|i| self.queue.get(i)).map(|q| &q.item))
     }
@@ -1201,6 +1217,17 @@ impl eframe::App for App {
             .frame(frame(theme::WINDOW, egui::Margin::symmetric(8, 4)))
             .show(ui, |ui| self.toolbar(ui));
 
+        if !matches!(self.engine, EngineState::Ready { .. }) {
+            egui::Panel::top("engine_banner")
+                .frame(
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(0xFF, 0xF8, 0xD2))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(0xC9, 0xB9, 0x6A)))
+                        .inner_margin(egui::Margin::symmetric(12, 8)),
+                )
+                .show(ui, |ui| self.engine_banner(ui));
+        }
+
         if self.page != Page::Monitor {
             egui::Panel::bottom("downloads")
                 .resizable(true)
@@ -1265,7 +1292,7 @@ impl eframe::App for App {
                     ui.add_space(6.0);
                     ui.label(
                         "Zest is a retro front end for your Spotify account. Music streams through the \
-                         official Spotify app in the background; nothing is downloaded.",
+                         Spotify's own headless player (Soloist) in the background; nothing is downloaded.",
                     );
                     ui.add_space(4.0);
                     ui.label(RichText::new("Shortcuts").strong());
@@ -1277,6 +1304,98 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Guidance while Zest's player (Soloist) isn't ready.
+    fn engine_banner(&mut self, ui: &mut Ui) {
+        let heading = |ui: &mut Ui, t: &str| {
+            ui.label(RichText::new(t).font(theme::bold(13.0)));
+        };
+        match self.engine.clone() {
+            EngineState::Starting => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0));
+                    ui.label("Starting Zest's player…");
+                });
+            }
+            EngineState::Missing | EngineState::Expired => {
+                let expired = self.engine == EngineState::Expired;
+                heading(
+                    ui,
+                    if expired {
+                        "Zest's player needs updating (Spotify Soloist builds last 90 days)"
+                    } else {
+                        "Zest's player isn't installed yet"
+                    },
+                );
+                ui.label(
+                    "Zest plays music with Spotify Soloist, Spotify's official background player. \
+                     Spotify asks each user to download it themselves:",
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Open Soloist download page").clicked() {
+                        let _ = open::that(crate::engine::DOWNLOAD_PAGE);
+                    }
+                    ui.label("Download the Linux x86_64 build, extract it, and put the");
+                    ui.label(RichText::new("soloist").monospace());
+                    ui.label("file in");
+                    ui.label(RichText::new("~/.local/bin/").monospace());
+                    if ui.button("Check again").clicked() {
+                        self.send(Cmd::EngineRetry);
+                    }
+                });
+            }
+            EngineState::NeedKey => {
+                heading(ui, "Zest's player needs your Spotify Soloist key (one time)");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("1.");
+                    if ui.button("Open Soloist key page").clicked() {
+                        let _ = open::that(crate::engine::KEY_PAGE);
+                    }
+                    ui.label("Log in, accept the terms, and click Generate. 2. Paste the key here:");
+                });
+                ui.horizontal(|ui| {
+                    let te = ui.add(
+                        egui::TextEdit::singleline(&mut self.soloist_key_input)
+                            .password(true)
+                            .desired_width(320.0)
+                            .hint_text("Soloist API key"),
+                    );
+                    let ok = !self.soloist_key_input.trim().is_empty();
+                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let btn = egui::Button::new(RichText::new("Save Key").strong().color(Color32::WHITE))
+                        .fill(if ok { theme::LIME_DARK } else { Color32::from_gray(0xA8) });
+                    if (ui.add_enabled(ok, btn).clicked() || (enter && ok)) && ok {
+                        let key = std::mem::take(&mut self.soloist_key_input);
+                        self.send(Cmd::SaveSoloistKey(key.trim().to_string()));
+                        self.engine = EngineState::Starting;
+                    }
+                });
+                ui.label(
+                    RichText::new("The key is stored by Soloist itself (not by Zest) and is never shown on screen.")
+                        .small()
+                        .color(theme::TEXT_DIM),
+                );
+            }
+            EngineState::NeedPairing { name } => {
+                heading(ui, "Last step: sign in Zest's player (one time)");
+                ui.label(format!(
+                    "Soloist signs in through Spotify Connect. On your phone (on the same Wi-Fi as this \
+                     computer), open Spotify, tap the speaker/devices icon and choose “{name}”. \
+                     Zest picks it up automatically; after that you won't need your phone again."
+                ));
+            }
+            EngineState::Failed(e) => {
+                heading(ui, "Zest's player stopped");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(e).color(theme::ERROR));
+                    if ui.button("Try again").clicked() {
+                        self.send(Cmd::EngineRetry);
+                    }
+                });
+            }
+            EngineState::Ready { .. } => {}
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let typing = ctx.egui_wants_keyboard_input();
         let (space, ctrl_f, ctrl_right, ctrl_left) = ctx.input(|i| {
@@ -1359,6 +1478,17 @@ impl App {
                     self.tabs.clear();
                 }
             });
+            ui.menu_button("Player", |ui| {
+                if ui.button("Check Zest's Player Again").clicked() {
+                    self.send(Cmd::EngineRetry);
+                }
+                if ui.button("Enter a New Soloist Key…").clicked() {
+                    self.engine = EngineState::NeedKey;
+                }
+                if ui.button("Download Latest Soloist…").clicked() {
+                    let _ = open::that(crate::engine::DOWNLOAD_PAGE);
+                }
+            });
             ui.menu_button("Help", |ui| {
                 if ui.button("About Zest").clicked() {
                     self.show_about = true;
@@ -1375,12 +1505,21 @@ impl App {
                 let mut c = child(ui, r.shrink2(vec2(5.0, 1.0)), Layout::left_to_right(Align::Center));
                 f(&mut c);
             };
-            let (level, label) = match self.auth {
-                Auth::In => (5, "Connection: Excellent"),
+            let blink = (((self.started.elapsed().as_millis() / 300) % 6) as u32, "Connecting…");
+            let (level, label) = match (&self.auth, &self.engine) {
+                (Auth::In, EngineState::Ready { .. }) => (5, "Player: Ready"),
+                (Auth::In, EngineState::Starting) => (blink.0, "Player: starting…"),
+                (Auth::In, EngineState::NeedPairing { .. }) => (2, "Player: needs sign-in"),
+                (Auth::In, EngineState::NeedKey) => (1, "Player: needs key"),
+                (Auth::In, EngineState::Missing) => (0, "Player: not installed"),
+                (Auth::In, EngineState::Expired) => (0, "Player: expired"),
+                (Auth::In, _) => (0, "Player: stopped"),
+                (auth, _) => match auth {
                 Auth::Waiting | Auth::Starting => {
                     (((self.started.elapsed().as_millis() / 300) % 6) as u32, "Connecting…")
                 }
                 _ => (0, "Offline"),
+                },
             };
             seg(ui, 180.0, &mut |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(22.0, 14.0), Sense::hover());
@@ -1402,7 +1541,7 @@ impl App {
                     .as_ref()
                     .and_then(|id| self.devices.iter().find(|d| &d.id == id))
                     .map(|d| d.name.clone())
-                    .unwrap_or_else(|| "Spotify app (starts on play)".into());
+                    .unwrap_or_else(|| "Zest player (this computer)".into());
                 let mut pick = None;
                 let mut refresh = false;
                 seg(ui, 230.0, &mut |ui| {
@@ -1411,6 +1550,9 @@ impl App {
                         .selected_text(RichText::new(&name).small())
                         .width(150.0)
                         .show_ui(ui, |ui| {
+                            if ui.selectable_label(self.device_sel.is_none(), "Zest player (this computer)").clicked() {
+                                pick = Some(ENGINE_DEVICE.to_string());
+                            }
                             for d in &self.devices {
                                 let label = format!("{} ({})", d.name, d.kind);
                                 if ui.selectable_label(self.device_sel.as_deref() == Some(d.id.as_str()), label).clicked() {
@@ -1418,7 +1560,7 @@ impl App {
                                 }
                             }
                             if self.devices.is_empty() {
-                                ui.label(RichText::new("No Spotify apps open").small());
+                                ui.label(RichText::new("Other Spotify speakers on your account show up here").small());
                             }
                             ui.separator();
                             if ui.button("Refresh list").clicked() {
@@ -1427,7 +1569,7 @@ impl App {
                         });
                 });
                 if let Some(id) = pick {
-                    self.device_sel = Some(id.clone());
+                    self.device_sel = (id != ENGINE_DEVICE).then(|| id.clone());
                     self.send(Cmd::SelectDevice(id));
                 }
                 if refresh {
@@ -1472,8 +1614,8 @@ impl App {
         });
         ui.add_space(6.0);
         ui.label(
-            "Zest plays your music through the official Spotify app and needs its own \
-             connection to Spotify. Spotify asks you to create that yourself:",
+            "Zest needs its own connection to Spotify for searching and browsing. \
+             Spotify asks you to create that yourself:",
         );
         ui.add_space(8.0);
 
@@ -1539,8 +1681,8 @@ impl App {
         ui.add_space(10.0);
         ui.label(
             RichText::new(
-                "Playback needs Spotify Premium and the Spotify app installed on this computer \
-                 (Zest opens it in the background for you). The Client ID is saved in ~/.config/zest/.",
+                "Playback needs Spotify Premium. Next, Zest will help you set up its player \
+                 (Spotify Soloist). The Client ID is saved in ~/.config/zest/.",
             )
             .small()
             .color(theme::TEXT_DIM),
@@ -1617,7 +1759,7 @@ impl App {
                         .small()
                         .color(theme::TEXT_DIM),
                 );
-                if ui.small_button("Use a different Spotify app (Client ID)…").clicked() {
+                if ui.small_button("Use a different Client ID…").clicked() {
                     self.send(Cmd::ResetSetup);
                 }
             }
@@ -1634,7 +1776,7 @@ impl App {
                 ui.add_space(10.0);
                 ui.label(RichText::new("Zest").font(theme::bold(24.0)).color(theme::LIME_DARK));
                 ui.label(RichText::new("retro music streaming").small().color(theme::TEXT_DIM))
-                    .on_hover_text("Streams your Spotify account through the Spotify app. Nothing is downloaded.");
+                    .on_hover_text("Streams your Spotify account. Nothing is downloaded.");
             });
             ui.add_space(18.0);
             for (p, label) in [(Page::Search, "Search"), (Page::Library, "Library"), (Page::Monitor, "Monitor")] {
@@ -2294,8 +2436,8 @@ impl App {
                             .device_sel
                             .as_ref()
                             .and_then(|id| self.devices.iter().find(|d| &d.id == id))
-                            .map(|d| format!("streaming through the Spotify app on “{}”", d.name))
-                            .unwrap_or_else(|| "streaming through the Spotify app".into());
+                            .map(|d| format!("playing on “{}”", d.name))
+                            .unwrap_or_else(|| "playing on Zest's player".into());
                         ui.label(
                             RichText::new(format!("{} · {} · {via}", fmt_time(q.item.duration_ms), q.status.label()))
                                 .small(),

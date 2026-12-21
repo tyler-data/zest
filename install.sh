@@ -20,10 +20,13 @@ chmod 644 "$APP_DIR/zest.desktop"
 command -v update-desktop-database >/dev/null && update-desktop-database "$APP_DIR" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 
-if ! command -v spotify >/dev/null && ! flatpak info com.spotify.Client >/dev/null 2>&1 && [ ! -e /snap/bin/spotify ]; then
+if [ -x "$BIN_DIR/soloist" ] || command -v soloist >/dev/null; then
+  echo "==> Found Spotify Soloist (Zest's player): $("${BIN_DIR}/soloist" --version 2>/dev/null || soloist --version)"
+else
   echo
-  echo "!! Zest plays music through the official Spotify app, which isn't installed."
-  echo "   Install it with:  flatpak install flathub com.spotify.Client"
+  echo "!! Zest plays music with Spotify Soloist, which you download from Spotify:"
+  echo "   https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates"
+  echo "   Put the 'soloist' file in $BIN_DIR/ (Zest also explains this when it starts)."
 fi
 
 echo "==> Installed. Launch “Zest” from the app menu, or run: $BIN_DIR/zest"

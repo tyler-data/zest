@@ -4,18 +4,13 @@ mod api;
 mod backend;
 mod theme;
 mod ui;
-mod x11;
+mod engine;
 
 use eframe::egui;
 
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,zest=info"))
         .init();
-
-    if std::env::args().any(|a| a == "--minimize-spotify") {
-        println!("minimized {} Spotify window(s)", x11::minimize_spotify_windows());
-        return Ok(());
-    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
