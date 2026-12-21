@@ -27,8 +27,9 @@ pub enum EngineState {
     Starting,
     /// `soloist` isn't installed.
     Missing,
-    /// Soloist needs the user's Soloist API key.
-    NeedKey,
+    /// Soloist needs the user's Soloist API key. `rejected`: Spotify refused
+    /// the key that was saved.
+    NeedKey { rejected: bool },
     /// Running, but not signed in to Spotify yet (one-time pairing).
     NeedPairing { name: String },
     Ready { name: String },
@@ -132,6 +133,20 @@ impl Engine {
         self.restart.notify_one();
     }
 
+    /// Stop the running Soloist (e.g. before saving a new key) and wait for it.
+    pub async fn stop_running(&self) {
+        let pid = *self.pid.lock().unwrap();
+        if let Some(pid) = pid {
+            let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+            for _ in 0..60 {
+                if self.pid.lock().unwrap().is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
     /// Stop Soloist gracefully (Zest is closing).
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
@@ -180,7 +195,7 @@ impl Engine {
                 Err(e) => {
                     let s = self.state();
                     match s {
-                        EngineState::Missing | EngineState::NeedKey | EngineState::Expired => true,
+                        EngineState::Missing | EngineState::NeedKey { .. } | EngineState::Expired => true,
                         _ => {
                             failures += 1;
                             log::warn!("Soloist stopped: {e:#}");
@@ -261,6 +276,14 @@ impl Engine {
                     if l.contains("expired") {
                         expired.store(true, Ordering::Relaxed);
                     }
+                    if l.contains("login failed") {
+                        // Pairing reached Spotify, which refused the Soloist key.
+                        need_key.store(true, Ordering::Relaxed);
+                        me.set_state(EngineState::NeedKey { rejected: true });
+                        me.ui.send(Ev::Log(
+                            "Spotify rejected the Soloist key while signing in Zest's player.".into(),
+                        ));
+                    }
                     if let Some(days) = l.split("client expires in ").nth(1) {
                         let days = days.split_whitespace().next().unwrap_or("").to_string();
                         if days.parse::<u32>().is_ok_and(|d| d <= 14) {
@@ -308,7 +331,8 @@ impl Engine {
             self.set_state(EngineState::Expired);
             anyhow!("Soloist build expired")
         } else if need_key.load(Ordering::Relaxed) {
-            self.set_state(EngineState::NeedKey);
+            let rejected = matches!(self.state(), EngineState::NeedKey { rejected: true });
+            self.set_state(EngineState::NeedKey { rejected });
             anyhow!("Soloist API key missing")
         } else {
             anyhow!("Soloist exited (code {code:?}); see {}", log_path().display())

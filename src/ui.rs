@@ -510,7 +510,8 @@ impl App {
                     let msg = match &state {
                         EngineState::Starting => "Starting Zest's player…".to_string(),
                         EngineState::Missing => "Zest's player (Spotify Soloist) isn't installed".into(),
-                        EngineState::NeedKey => "Zest's player needs your Soloist key".into(),
+                        EngineState::NeedKey { rejected: false } => "Zest's player needs your Soloist key".into(),
+                        EngineState::NeedKey { rejected: true } => "Spotify rejected the Soloist key".into(),
                         EngineState::NeedPairing { name } => format!("Zest's player “{name}” is waiting for its one-time sign-in"),
                         EngineState::Ready { name } => format!("Zest's player “{name}” is ready"),
                         EngineState::Expired => "Zest's player build expired; download the latest Soloist".into(),
@@ -1343,8 +1344,20 @@ impl App {
                     }
                 });
             }
-            EngineState::NeedKey => {
-                heading(ui, "Zest's player needs your Spotify Soloist key (one time)");
+            EngineState::NeedKey { rejected } => {
+                if rejected {
+                    heading(ui, "Spotify didn't accept that Soloist key. Please enter it again");
+                    ui.label(
+                        RichText::new(
+                            "Use the key from the “Spotify Soloist API Key” page (not your app's Client ID \
+                             or Client Secret), generated while logged in to the same Premium account you \
+                             pair from your phone. If unsure, generate a fresh key.",
+                        )
+                        .color(theme::ERROR),
+                    );
+                } else {
+                    heading(ui, "Zest's player needs your Spotify Soloist key (one time)");
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.label("1.");
                     if ui.button("Open Soloist key page").clicked() {
@@ -1483,7 +1496,7 @@ impl App {
                     self.send(Cmd::EngineRetry);
                 }
                 if ui.button("Enter a New Soloist Key…").clicked() {
-                    self.engine = EngineState::NeedKey;
+                    self.engine = EngineState::NeedKey { rejected: false };
                 }
                 if ui.button("Download Latest Soloist…").clicked() {
                     let _ = open::that(crate::engine::DOWNLOAD_PAGE);
@@ -1510,7 +1523,7 @@ impl App {
                 (Auth::In, EngineState::Ready { .. }) => (5, "Player: Ready"),
                 (Auth::In, EngineState::Starting) => (blink.0, "Player: starting…"),
                 (Auth::In, EngineState::NeedPairing { .. }) => (2, "Player: needs sign-in"),
-                (Auth::In, EngineState::NeedKey) => (1, "Player: needs key"),
+                (Auth::In, EngineState::NeedKey { .. }) => (1, "Player: needs key"),
                 (Auth::In, EngineState::Missing) => (0, "Player: not installed"),
                 (Auth::In, EngineState::Expired) => (0, "Player: expired"),
                 (Auth::In, _) => (0, "Player: stopped"),

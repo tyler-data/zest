@@ -440,6 +440,8 @@ impl Backend {
             Cmd::SaveSoloistKey(key) => {
                 let (ui, engine) = (self.ui.clone(), self.engine.clone());
                 tokio::spawn(async move {
+                    // Soloist locks its data folder while running; stop it first.
+                    engine.stop_running().await;
                     match crate::engine::save_api_key(&key).await {
                         Ok(()) => {
                             ui.send(Ev::Status("Soloist key saved. Starting Zest's player…".into()));
