@@ -331,3 +331,64 @@ impl std::fmt::Display for ApiError {
 }
 
 impl std::error::Error for ApiError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_track_with_album_and_artists() {
+        let v = json!({
+            "id": "abc", "uri": "spotify:track:abc", "name": "Song", "type": "track",
+            "duration_ms": 201000, "explicit": true, "popularity": 77,
+            "artists": [{"name": "A"}, {"name": "B"}],
+            "album": {"id": "al1", "name": "Record", "release_date": "1999-04-01"}
+        });
+        let t = parse_item(Kind::Track, &v).unwrap();
+        assert_eq!(t.artist, "A, B");
+        assert_eq!(t.album, "Record");
+        assert_eq!(t.year, "1999");
+        assert_eq!(t.popularity, Some(77));
+        assert!(t.explicit && t.playable);
+    }
+
+    #[test]
+    fn tolerates_missing_popularity_and_skips_episodes_and_local_files() {
+        let t = parse_item(Kind::Track, &json!({"uri": "spotify:track:x", "name": "N"})).unwrap();
+        assert_eq!(t.popularity, None);
+        let ep = json!({"uri": "spotify:episode:e", "name": "Pod", "type": "episode"});
+        assert!(parse_item(Kind::Track, &ep).is_none());
+        let local = json!({"uri": "spotify:local:a:b:c:1", "name": "L", "is_local": true});
+        assert!(!parse_item(Kind::Track, &local).unwrap().playable);
+        assert!(parse_item(Kind::Track, &Value::Null).is_none());
+    }
+
+    #[test]
+    fn playlist_count_from_new_and_old_shapes() {
+        let new = json!({"uri": "spotify:playlist:p", "name": "P", "owner": {"id": "u1"}, "items": {"total": 12}});
+        let old = json!({"uri": "spotify:playlist:p", "name": "P", "owner": {"display_name": "Me"}, "tracks": {"total": 5}});
+        let a = parse_item(Kind::Playlist, &new).unwrap();
+        let b = parse_item(Kind::Playlist, &old).unwrap();
+        assert_eq!((a.count, a.owner.as_str()), (Some(12), "u1"));
+        assert_eq!((b.count, b.owner.as_str()), (Some(5), "Me"));
+    }
+
+    #[test]
+    fn page_reads_playlist_entries_under_item_or_track() {
+        let v = json!({
+            "items": [
+                {"item": {"uri": "spotify:track:1", "name": "One"}},
+                {"track": {"uri": "spotify:track:2", "name": "Two"}},
+                {"track": null}
+            ],
+            "total": 3, "next": "https://api.spotify.com/next"
+        });
+        let p = page_of(&v, |x| {
+            x.get("item").or_else(|| x.get("track")).and_then(|t| parse_item(Kind::Track, t))
+        });
+        assert_eq!(p.items.len(), 2);
+        assert!(p.has_more);
+        assert_eq!(p.total, 3);
+    }
+}

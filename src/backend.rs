@@ -115,7 +115,9 @@ struct Backend {
     live: Option<Live>,
     dir: PathBuf,
     login_pending: bool,
-    login_done_rx: Option<tokio::sync::oneshot::Receiver<Result<Credentials, String>>>,
+    login_tx: UnboundedSender<(u64, Result<Credentials, String>)>,
+    login_gen: u64,
+    login_rx: Option<UnboundedReceiver<(u64, Result<Credentials, String>)>>,
     tasks: std::collections::HashMap<TabId, tokio::task::AbortHandle>,
 }
 
@@ -126,13 +128,16 @@ fn oauth_port() -> u16 {
 impl Backend {
     fn new(ui: UiLink) -> Self {
         let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("zest");
+        let (login_tx, login_rx) = tokio::sync::mpsc::unbounded_channel();
         Backend {
             ui,
             api: Arc::new(Api::new()),
             live: None,
             dir,
             login_pending: false,
-            login_done_rx: None,
+            login_tx,
+            login_gen: 0,
+            login_rx: Some(login_rx),
             tasks: Default::default(),
         }
     }
@@ -147,21 +152,21 @@ impl Backend {
     }
 
     async fn run(&mut self, mut rx: UnboundedReceiver<Cmd>) {
+        let mut login_rx = self.login_rx.take().expect("login channel");
         loop {
-            // Also wait for a pending browser login to finish.
-            let login_rx = self.login_done_rx.as_mut();
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(cmd) => self.handle(cmd).await,
                     None => break,
                 },
-                res = async { login_rx.unwrap().await }, if self.login_done_rx.is_some() => {
-                    self.login_done_rx = None;
+                Some((gen, res)) = login_rx.recv() => {
+                    if gen != self.login_gen {
+                        continue; // an abandoned earlier attempt
+                    }
                     self.login_pending = false;
                     match res {
-                        Ok(Ok(creds)) => self.connect(creds).await,
-                        Ok(Err(e)) => self.ui.send(Ev::LoginFailed(e)),
-                        Err(_) => self.ui.send(Ev::LoginFailed("sign-in was interrupted".into())),
+                        Ok(creds) => self.connect(creds).await,
+                        Err(e) => self.ui.send(Ev::LoginFailed(e)),
                     }
                 }
             }
@@ -190,30 +195,45 @@ impl Backend {
                 self.ui.send(Ev::LoggedOut);
             }
             Cmd::Search { tab, query, kind, max } => {
-                let Some(api_tok) = self.web_ready().await else { return };
+                let Some(api_tok) = self.web_ready().await else {
+                    self.ui.send(Ev::TabError { tab, msg: "Not connected to Spotify. Try again in a moment.".into() });
+                    return;
+                };
                 let (api, ui) = (self.api.clone(), self.ui.clone());
                 let session = self.live.as_ref().map(|l| l.session.clone());
                 self.track_task(tab, async move {
                     // Results trickle in page by page, like hits arriving from peers.
                     let mut offset = 0u32;
                     let mut tok = api_tok;
-                    let page_size = 10u32;
+                    // First page small so hits show up fast, then bigger pages.
+                    let mut page_size = 10u32;
+                    let mut small_only = false;
                     while offset < max {
-                        match api.search(&tok, &query, kind, offset, page_size).await {
+                        let want = page_size.min(max - offset);
+                        match api.search(&tok, &query, kind, offset, want).await {
                             Ok(p) => {
-                                let done = !p.has_more || offset + page_size >= max || p.items.is_empty();
+                                let done = !p.has_more || offset + want >= max || p.items.is_empty();
                                 let total = p.total;
                                 ui.send(Ev::Results { tab, items: p.items, total, done });
                                 if done {
                                     return;
                                 }
                             }
+                            Err(e) if want > 10 && e.downcast_ref::<crate::api::ApiError>().is_some_and(|a| a.status == 400) => {
+                                // Some app tiers cap search pages at 10.
+                                small_only = true;
+                                page_size = 10;
+                                continue;
+                            }
                             Err(e) => {
                                 ui.send(Ev::TabError { tab, msg: format!("{e:#}") });
                                 return;
                             }
                         }
-                        offset += page_size;
+                        offset += want;
+                        if !small_only {
+                            page_size = 50;
+                        }
                         tokio::time::sleep(Duration::from_millis(220)).await;
                         if let Some(s) = &session {
                             if let Ok(t) = s.token_provider().get_token(WEB_SCOPES).await {
@@ -225,7 +245,10 @@ impl Backend {
                 });
             }
             Cmd::Browse { tab, item } => {
-                let Some(tok) = self.web_ready().await else { return };
+                let Some(tok) = self.web_ready().await else {
+                    self.ui.send(Ev::TabError { tab, msg: "Not connected to Spotify. Try again in a moment.".into() });
+                    return;
+                };
                 let (api, ui) = (self.api.clone(), self.ui.clone());
                 self.track_task(tab, async move {
                     match item.kind {
@@ -260,7 +283,10 @@ impl Backend {
                 });
             }
             Cmd::Liked { tab } => {
-                let Some(tok) = self.web_ready().await else { return };
+                let Some(tok) = self.web_ready().await else {
+                    self.ui.send(Ev::TabError { tab, msg: "Not connected to Spotify. Try again in a moment.".into() });
+                    return;
+                };
                 let (api, ui) = (self.api.clone(), self.ui.clone());
                 self.track_task(tab, async move {
                     let mut offset = 0;
@@ -406,9 +432,10 @@ impl Backend {
             std::thread::sleep(Duration::from_millis(150));
         }
         self.login_pending = true;
+        self.login_gen += 1;
+        let gen = self.login_gen;
         self.ui.send(Ev::LoginWaiting);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.login_done_rx = Some(rx);
+        let tx = self.login_tx.clone();
         let client_id = SessionConfig::default().client_id;
         tokio::task::spawn_blocking(move || {
             let res = (|| -> Result<Credentials> {
@@ -424,7 +451,7 @@ impl Backend {
                 let tok = client.get_access_token().map_err(|e| anyhow!("{e}"))?;
                 Ok(Credentials::with_access_token(tok.access_token))
             })();
-            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+            let _ = tx.send((gen, res.map_err(|e| format!("{e:#}"))));
         });
     }
 
@@ -486,8 +513,8 @@ impl Backend {
         });
 
         let username = session.username();
-        let product = session.get_user_attribute("type").unwrap_or_default();
-        let country = session.country();
+        let mut product = session.get_user_attribute("type").unwrap_or_default();
+        let mut country = session.country();
         self.live = Some(Live { session, player, mixer });
 
         // Prefer the display name from the Web API when available.
@@ -495,6 +522,12 @@ impl Backend {
         if let Some(tok) = self.web_ready().await {
             if let Ok(p) = self.api.profile(&tok).await {
                 user = p.display_name;
+                if product.is_empty() {
+                    product = p.product;
+                }
+                if country.is_empty() {
+                    country = p.country;
+                }
             }
         }
         self.ui.send(Ev::LoggedIn { user, product, country, volume });

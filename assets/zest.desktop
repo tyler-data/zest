@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Zest
+GenericName=Music Player
+Comment=Spotify, the old-fashioned way — a retro file-sharing-style Spotify client
+Exec=@BIN@
+Icon=zest
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=spotify;music;player;retro;
+StartupWMClass=zest

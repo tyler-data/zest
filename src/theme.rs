@@ -143,7 +143,7 @@ pub fn seg_progress(p: &Painter, r: Rect, frac: f32, color: Color32) {
     sunken(p, r, WHITE);
     let inner = r.shrink(2.0);
     let fill_w = inner.width() * frac.clamp(0.0, 1.0);
-    let (block, gap) = (6.0, 2.0);
+    let (block, gap) = (6.0f32, 2.0f32);
     let mut x = inner.left();
     while x < inner.left() + fill_w - 0.5 {
         let w = block.min(inner.left() + fill_w - x);
