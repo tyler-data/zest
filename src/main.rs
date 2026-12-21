@@ -5,6 +5,7 @@ mod backend;
 mod theme;
 mod ui;
 mod engine;
+mod x11icon;
 
 use eframe::egui;
 
@@ -18,7 +19,10 @@ fn main() -> eframe::Result {
         .build()
         .expect("tokio runtime");
 
-    let icon = egui::IconData { rgba: theme::icon_rgba(64), width: 64, height: 64 };
+    // Same artwork as the desktop/menu icon (assets/zest.svg rendered to PNG).
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/zest-256.png"))
+        .unwrap_or_else(|_| egui::IconData { rgba: theme::icon_rgba(64), width: 64, height: 64 });
+    x11icon::apply_in_background(icon.clone());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Zest — Spotify, the old-fashioned way")
